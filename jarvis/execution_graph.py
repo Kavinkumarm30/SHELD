@@ -74,6 +74,7 @@ class ExecutionGraph(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     goal: str
+    subgoals: list[str] = Field(default_factory=list)
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[list[str]] = Field(default_factory=list)
     done: bool = False

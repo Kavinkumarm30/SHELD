@@ -29,3 +29,22 @@ def test_planner_decision_accepts_additional_steps():
     )
     assert not decision.done
     assert decision.add_steps[0].tool == "respond"
+
+
+def test_planner_validates_hierarchical_graph_payload():
+    planner = TaskPlanner(brain=None)
+    graph = planner._validate_graph(
+        {
+            "goal": "analyze dataset",
+            "subgoals": ["download dataset", "plot dataset"],
+            "nodes": [
+                {"id": "search", "tool": "web_search", "input": {"query": "csv dataset"}},
+                {"id": "answer", "tool": "respond", "input": {"message": "done"}},
+            ],
+            "edges": [["search", "answer"]],
+        },
+        "analyze dataset",
+    )
+
+    assert graph.subgoals == ["download dataset", "plot dataset"]
+    assert graph.nodes[0].tool == "web_search"

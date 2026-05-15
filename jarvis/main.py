@@ -11,18 +11,22 @@ from typing import Any
 from .agent import AgentEngine
 from .brain import BrainError, OllamaBrain
 from .config import AppConfig
+from .consolidation import MemoryConsolidator
 from .deterministic_verifier import DeterministicVerifier
 from .executor import ExecutionResult, WindowsExecutor
 from .intent_router import IntentRouter, RoutedIntent
 from .memory import MemoryStore
 from .observer import EnvironmentObserver
 from .parser import CommandParser, ParserError
+from .policy_engine import PolicyEngine
 from .planner import TaskPlanner
 from .reflection import ReflectionEngine
 from .schema import AssistantCommand
+from .skills import SkillLibrary
 from .speech import FasterWhisperSpeechRecognizer, SpeechError
 from .tts import Pyttsx3Speaker
 from .verifier import StepVerifier
+from .vision import VisionAwareness
 
 
 EXIT_WORDS = {"exit", "quit", "stop", "goodbye"}
@@ -548,6 +552,10 @@ def main(argv: list[str] | None = None) -> int:
         deterministic_verifier=DeterministicVerifier(),
         observer=EnvironmentObserver(),
         reflection_engine=ReflectionEngine(brain=brain),
+        skill_library=SkillLibrary(),
+        policy_engine=PolicyEngine(),
+        vision=VisionAwareness(),
+        consolidator=MemoryConsolidator(memory),
     )
     return assistant.run(once=args.once or bool(args.command), initial_command=args.command)
 

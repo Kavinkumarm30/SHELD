@@ -3,14 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections import Counter
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .adaptation_controller import AdaptationController
 from .config import AppConfig
+from .consolidation import CognitiveCompressor, MemoryConsolidator
 from .deterministic_verifier import DeterministicVerifier
+from .drift_detector import DriftDetector
 from .execution_graph import (
     ExecutionGraph,
     GraphNode,
@@ -20,11 +23,18 @@ from .execution_graph import (
     validate_execution_graph,
 )
 from .executor import ExecutionResult, TOOLS_METADATA, ToolError, WindowsExecutor
+from .governance import GovernanceRulesEngine
+from .health_monitor import RuntimeHealthMonitor
+from .hygiene import CognitiveHygiene
 from .memory import MemoryStore
 from .observer import EnvironmentObserver
+from .policy_engine import PolicyEngine
 from .planner import AgentPlan, PlanError, PlanStep, PlannerDecision, REPLAN_STRATEGIES, TaskPlanner
 from .reflection import ReflectionEngine
+from .skills import SkillLibrary
+from .trust_engine import TrustEngine
 from .verifier import StepVerifier, VerificationResult
+from .vision import VisionAwareness
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +61,22 @@ def _initial_state(goal: str) -> dict[str, Any]:
             "environment": {},
         },
         "runtime_events": [],
+        "skills": [],
+        "skill_reused": None,
+        "policy": {},
+        "trust": {},
+        "drift": {},
+        "health": {},
+        "adaptation": {},
+        "governance": {},
+        "hygiene": {},
+        "compressed_context": "",
+        "compressed_world_state": {},
+        "costs": {
+            "tool_cost": {},
+            "llm_calls": {},
+            "execution_latency": {},
+        },
         "replanning": {
             "attempts": 0,
             "strategies_used": [],
@@ -93,6 +119,17 @@ class AgentEngine:
     deterministic_verifier: DeterministicVerifier = field(default_factory=DeterministicVerifier)
     observer: EnvironmentObserver = field(default_factory=EnvironmentObserver)
     reflection_engine: ReflectionEngine = field(default_factory=ReflectionEngine)
+    skill_library: SkillLibrary = field(default_factory=SkillLibrary)
+    policy_engine: PolicyEngine = field(default_factory=PolicyEngine)
+    trust_engine: TrustEngine = field(default_factory=TrustEngine)
+    drift_detector: DriftDetector = field(default_factory=DriftDetector)
+    adaptation_controller: AdaptationController = field(default_factory=AdaptationController)
+    health_monitor: RuntimeHealthMonitor = field(default_factory=RuntimeHealthMonitor)
+    governance: GovernanceRulesEngine = field(default_factory=GovernanceRulesEngine)
+    hygiene: CognitiveHygiene = field(default_factory=CognitiveHygiene)
+    compressor: CognitiveCompressor = field(default_factory=CognitiveCompressor)
+    vision: VisionAwareness = field(default_factory=VisionAwareness)
+    consolidator: MemoryConsolidator | None = None
 
     async def run_goal(self, goal: str) -> AgentRunResult:
         state = _initial_state(goal)
@@ -100,7 +137,8 @@ class AgentEngine:
         steps_run = 0
 
         await self._refresh_world_state(state, force=True)
-        memory_context = await asyncio.to_thread(self.memory.context_for_prompt)
+        await self._prepare_cognition(goal, state)
+        memory_context = state.get("compressed_context") or await asyncio.to_thread(self.memory.context_for_prompt)
         graph = await self._create_graph(goal, memory_context, state)
         self._sync_state_graph(state, graph)
 
@@ -114,7 +152,12 @@ class AgentEngine:
             task_id,
             state,
             "graph_validated",
-            {"graph": graph.safe_dump(), "node_count": len(graph.nodes)},
+            {
+                "graph": graph.safe_dump(),
+                "node_count": len(graph.nodes),
+                "skill_reused": state.get("skill_reused"),
+                "policy": state.get("policy", {}),
+            },
         )
 
         logger.info(
@@ -123,15 +166,17 @@ class AgentEngine:
         )
 
         if graph.done:
+            blocked = bool((state.get("governance") or {}).get("blocked"))
             decision = GraphPlannerDecision(
                 done=True,
-                failed=False,
+                failed=blocked,
                 final_response=graph.final_response or "The task is already complete.",
             )
             return await self._finish(task_id, graph, decision, observations, steps_run, state)
 
         while steps_run < self.config.agent_max_steps:
             await self._refresh_world_state(state)
+            self._update_runtime_governance(state, graph)
             self._sync_state_graph(state, graph)
 
             supervisor_reason = self._supervisor_stop_reason(state, steps_run)
@@ -146,7 +191,7 @@ class AgentEngine:
             if not graph.has_pending():
                 decision = await self._observe_graph(goal, graph, observations, state)
                 try:
-                    self._apply_graph_decision(graph, decision)
+                    self._apply_graph_decision(graph, decision, state)
                 except GraphValidationError as exc:
                     final = self._failure_json(f"Planner produced an invalid graph update: {exc}", state)
                     await self._persist_task(task_id, "failed", final, graph, state)
@@ -234,7 +279,7 @@ class AgentEngine:
                 decision = await self._observe_graph(goal, graph, observations, state)
 
             try:
-                self._apply_graph_decision(graph, decision)
+                self._apply_graph_decision(graph, decision, state)
             except GraphValidationError as exc:
                 decision = GraphPlannerDecision(
                     done=True,
@@ -266,21 +311,51 @@ class AgentEngine:
         memory_context: str,
         state: dict[str, Any],
     ) -> ExecutionGraph:
-        tool_metadata = self._tool_metadata()
-        world_state = state.get("world_state", {})
+        tool_metadata = self._tool_metadata(state.get("policy") or {})
+        world_state = state.get("compressed_world_state") or state.get("world_state", {})
+        skill = self.skill_library.best_direct_skill(state.get("skills") or [], state.get("policy") or {})
+        if skill:
+            graph = self.skill_library.graph_from_skill(skill, goal)
+            state["skill_reused"] = {
+                "skill_name": skill.get("skill_name"),
+                "match_score": skill.get("match_score"),
+                "success_rate": skill.get("success_rate"),
+                "confidence": skill.get("confidence"),
+                "trust_score": skill.get("trust_score"),
+                "mode": "direct",
+            }
+            logger.info("Reusing direct skill", extra={"event": "skill.reused", "skill": state["skill_reused"]})
+            return self._governed_graph(validate_execution_graph(graph), state)
+
         if hasattr(self.planner, "create_execution_graph"):
-            graph = await asyncio.to_thread(
-                self.planner.create_execution_graph,
-                goal,
-                memory_context,
-                state,
-                world_state,
-                tool_metadata,
-            )
-            return validate_execution_graph(graph)
+            try:
+                graph = await asyncio.to_thread(
+                    self.planner.create_execution_graph,
+                    goal=goal,
+                    memory_context=memory_context,
+                    state=state,
+                    world_state=world_state,
+                    tool_metadata=tool_metadata,
+                    skill_hints=state.get("skills") or [],
+                    policy=state.get("policy") or {},
+                    compressed_context=state.get("compressed_context", ""),
+                )
+            except TypeError as exc:
+                if "unexpected keyword" not in str(exc):
+                    raise
+                graph = await asyncio.to_thread(
+                    self.planner.create_execution_graph,
+                    goal,
+                    memory_context,
+                    state,
+                    world_state,
+                    tool_metadata,
+                )
+            await asyncio.to_thread(self.memory.record_cost, "llm_calls", "planner.create_graph", 1.0)
+            return self._governed_graph(validate_execution_graph(graph), state)
 
         plan = await asyncio.to_thread(self.planner.create_plan, goal, memory_context, state)
-        return self._plan_to_graph(plan)
+        return self._governed_graph(self._plan_to_graph(plan), state)
 
     async def _execute_node(
         self,
@@ -290,6 +365,21 @@ class AgentEngine:
         state: dict[str, Any],
     ) -> NodeExecutionOutcome:
         step = node.to_step(self._node_number(graph, node))
+        precheck = self._validate_node_governance(graph, node, state)
+        if not precheck.allowed:
+            message = "Governance blocked node execution: " + "; ".join(precheck.violations)
+            result = ExecutionResult(False, message, {"tool": node.tool, "governance": precheck.safe_dump()})
+            verification = VerificationResult(
+                valid=False,
+                confidence=1.0,
+                reason=message,
+                complete=False,
+            )
+            node.status = "failed"
+            node.result = message[:1200]
+            observation = self._make_observation(step, result, verification, node_id=node.id)
+            return NodeExecutionOutcome(node, step, result, verification, observation, False)
+        started = time.perf_counter()
         logger.info(
             "Agent executing graph node",
             extra={"event": "agent.node.start", "task_id": task_id, "node": node.safe_dump(), "step": step.safe_dump()},
@@ -299,6 +389,10 @@ class AgentEngine:
         except Exception as exc:
             logger.exception("Agent node crashed", extra={"event": "agent.node.error", "node": node.safe_dump()})
             result = ExecutionResult(False, f"Agent node failed before execution: {exc}")
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        result.data.setdefault("latency_ms", round(latency_ms, 2))
+        await asyncio.to_thread(self.memory.record_cost, "tool_latency", step.tool, latency_ms)
+        self._record_state_cost(state, "execution_latency", step.tool, latency_ms)
 
         await self._refresh_world_state(state, force=True)
         verification = await self._verify_step(state, step, result)
@@ -388,6 +482,8 @@ class AgentEngine:
         else:
             try:
                 verification = await asyncio.to_thread(self.verifier.verify_step, state, step, result)
+                await asyncio.to_thread(self.memory.record_cost, "llm_calls", "verifier", 1.0)
+                self._record_state_cost(state, "llm_calls", "verifier", 1.0)
             except Exception as exc:
                 logger.warning("Verifier failed closed", extra={"event": "agent.verifier.error", "error": str(exc)})
                 verification = VerificationResult(
@@ -417,15 +513,41 @@ class AgentEngine:
         memory_context = await asyncio.to_thread(self.memory.context_for_prompt)
         try:
             if hasattr(self.planner, "update_graph_after_observation"):
-                return await asyncio.to_thread(
-                    self.planner.update_graph_after_observation,
-                    goal=goal,
-                    graph=graph,
-                    observations=observations,
-                    memory_context=memory_context,
-                    state=state,
-                    world_state=state.get("world_state", {}),
-                    tool_metadata=self._tool_metadata(),
+                try:
+                    decision = await asyncio.to_thread(
+                        self.planner.update_graph_after_observation,
+                        goal=goal,
+                        graph=graph,
+                        observations=observations,
+                        memory_context=memory_context,
+                        state=state,
+                        world_state=state.get("compressed_world_state") or state.get("world_state", {}),
+                        tool_metadata=self._tool_metadata(state.get("policy") or {}),
+                        skill_hints=state.get("skills") or [],
+                        policy=state.get("policy") or {},
+                        compressed_context=state.get("compressed_context", ""),
+                    )
+                except TypeError as exc:
+                    if "unexpected keyword" not in str(exc):
+                        raise
+                    decision = await asyncio.to_thread(
+                        self.planner.update_graph_after_observation,
+                        goal=goal,
+                        graph=graph,
+                        observations=observations,
+                        memory_context=memory_context,
+                        state=state,
+                        world_state=state.get("world_state", {}),
+                        tool_metadata=self._tool_metadata(),
+                    )
+                await asyncio.to_thread(self.memory.record_cost, "llm_calls", "planner.observe", 1.0)
+                self._record_state_cost(state, "llm_calls", "planner.observe", 1.0)
+                return decision
+            if not hasattr(self.planner, "update_after_observation"):
+                return GraphPlannerDecision(
+                    done=True,
+                    failed=False,
+                    final_response=observations[-1]["message"] if observations else "Task completed.",
                 )
             legacy_decision = await asyncio.to_thread(
                 self.planner.update_after_observation,
@@ -491,19 +613,41 @@ class AgentEngine:
             memory_context = await asyncio.to_thread(self.memory.context_for_prompt)
             try:
                 if hasattr(self.planner, "replan_graph_with_strategy"):
-                    decision = await asyncio.to_thread(
-                        self.planner.replan_graph_with_strategy,
-                        goal=goal,
-                        graph=graph,
-                        failed_node=failed_node,
-                        failure=failure,
-                        observations=observations,
-                        strategy=strategy,
-                        memory_context=memory_context,
-                        state=state,
-                        world_state=state.get("world_state", {}),
-                        tool_metadata=self._tool_metadata(),
-                    )
+                    try:
+                        decision = await asyncio.to_thread(
+                            self.planner.replan_graph_with_strategy,
+                            goal=goal,
+                            graph=graph,
+                            failed_node=failed_node,
+                            failure=failure,
+                            observations=observations,
+                            strategy=strategy,
+                            memory_context=memory_context,
+                            state=state,
+                            world_state=state.get("compressed_world_state") or state.get("world_state", {}),
+                            tool_metadata=self._tool_metadata(state.get("policy") or {}),
+                            skill_hints=state.get("skills") or [],
+                            policy=state.get("policy") or {},
+                            compressed_context=state.get("compressed_context", ""),
+                        )
+                    except TypeError as exc:
+                        if "unexpected keyword" not in str(exc):
+                            raise
+                        decision = await asyncio.to_thread(
+                            self.planner.replan_graph_with_strategy,
+                            goal=goal,
+                            graph=graph,
+                            failed_node=failed_node,
+                            failure=failure,
+                            observations=observations,
+                            strategy=strategy,
+                            memory_context=memory_context,
+                            state=state,
+                            world_state=state.get("world_state", {}),
+                            tool_metadata=self._tool_metadata(),
+                        )
+                    await asyncio.to_thread(self.memory.record_cost, "llm_calls", "planner.replan", 1.0)
+                    self._record_state_cost(state, "llm_calls", "planner.replan", 1.0)
                 else:
                     legacy_decision = await asyncio.to_thread(
                         self.planner.replan_with_strategy,
@@ -549,9 +693,16 @@ class AgentEngine:
         available = [strategy for strategy in REPLAN_STRATEGIES if strategy not in used]
         if not available:
             available = list(REPLAN_STRATEGIES)
-        return available[:remaining]
+        control = dict(state.get("adaptation") or {})
+        control["max_replans"] = min(remaining, int(control.get("max_replans", remaining) or remaining))
+        return self.adaptation_controller.filter_replan_strategies(available, control)
 
-    def _apply_graph_decision(self, graph: ExecutionGraph, decision: GraphPlannerDecision) -> None:
+    def _apply_graph_decision(
+        self,
+        graph: ExecutionGraph,
+        decision: GraphPlannerDecision,
+        state: dict[str, Any] | None = None,
+    ) -> None:
         if decision.add_nodes:
             graph.append_nodes(decision.add_nodes, decision.add_edges)
         if decision.done:
@@ -560,6 +711,21 @@ class AgentEngine:
             if decision.failed:
                 self._skip_pending_nodes(graph)
         validate_execution_graph(graph)
+        if state is not None:
+            validation = self._graph_trust_validation(graph, state)
+            governance = self.governance.evaluate(
+                state=state,
+                graph=graph,
+                policy=state.get("policy") or {},
+                trust=validation,
+                health=state.get("health") or {},
+                drift=state.get("drift") or {},
+                adaptation=state.get("adaptation") or {},
+            )
+            state["trust"]["graph_validation"] = validation.safe_dump()
+            state["governance"]["last_decision"] = governance.safe_dump()
+            if not governance.allowed:
+                raise GraphValidationError("; ".join(governance.violations))
 
     async def _finish(
         self,
@@ -584,6 +750,7 @@ class AgentEngine:
             {"ok": ok, "steps_run": steps_run, "final_response": final[:1000]},
         )
         await self._reflect(task_id, graph.goal, state, final)
+        await self._learn_and_consolidate(task_id, graph, state, ok)
         await self._persist_task(task_id, "completed" if ok else "failed", final, graph, state)
         logger.info(
             "Agent finished graph task",
@@ -623,6 +790,7 @@ class AgentEngine:
     async def _refresh_world_state(self, state: dict[str, Any], force: bool = False) -> None:
         paths = [str(path) for path in state.get("artifacts", {}).get("files_created", [])]
         environment = await asyncio.to_thread(self.observer.get_environment_snapshot, paths, force)
+        visual = await asyncio.to_thread(self.vision.get_visual_snapshot, environment, force=force)
         world_state = {
             "open_apps": environment.get("open_windows", [])[:20],
             "known_files": list(state.get("artifacts", {}).get("files_created", []))[-20:],
@@ -633,8 +801,10 @@ class AgentEngine:
                 }
             ],
             "environment": environment,
+            "vision": visual,
         }
         state["world_state"] = world_state
+        state["compressed_world_state"] = self.compressor.compress_world_state(world_state)
         await asyncio.to_thread(self.memory.update_world_state, world_state)
 
     async def _record_event(
@@ -723,12 +893,128 @@ class AgentEngine:
     def _supervisor_stop_reason(self, state: dict[str, Any], steps_run: int) -> str:
         if steps_run >= self.config.agent_max_steps:
             return f"Execution budget reached: {self.config.agent_max_steps} steps."
+        governance = state.get("governance") or {}
+        if governance.get("blocked"):
+            return str(governance.get("reason") or "Governance blocked execution.")
         counts = state.get("supervisor", {}).get("failure_counts", {})
         limit = max(1, self.config.agent_repeated_failure_limit)
         for key, count in counts.items():
             if int(count) >= limit:
                 return f"Repeated failures detected for {key}: {count} attempts."
         return ""
+
+    def _governed_graph(self, graph: ExecutionGraph, state: dict[str, Any]) -> ExecutionGraph:
+        if graph.done and '"status": "failed"' in (graph.final_response or ""):
+            state.setdefault("governance", {})["blocked"] = True
+            state["governance"]["reason"] = graph.final_response[:500]
+            return graph
+        validation = self._graph_trust_validation(graph, state)
+        self._update_runtime_governance(state, graph, validation)
+        if validation.allowed and not (state.get("governance") or {}).get("blocked"):
+            return graph
+        reasons = validation.reasons or [str((state.get("governance") or {}).get("reason") or "governance rejected graph")]
+        state.setdefault("governance", {})["blocked"] = True
+        state["governance"]["reason"] = "; ".join(reasons[:3])
+        return ExecutionGraph(
+            goal=graph.goal,
+            nodes=[],
+            edges=[],
+            done=True,
+            final_response=self._failure_json(
+                f"Governance rejected the execution graph: {'; '.join(reasons[:3])}",
+                state,
+            ),
+        )
+
+    def _update_runtime_governance(
+        self,
+        state: dict[str, Any],
+        graph: ExecutionGraph | None = None,
+        trust_validation=None,
+    ) -> None:
+        drift = self.drift_detector.detect(state, self.memory, graph)
+        health = self.health_monitor.evaluate(
+            memory=self.memory,
+            state=state,
+            graph=graph,
+            policy=state.get("policy") or {},
+        )
+        adaptation = self.adaptation_controller.control(
+            policy=state.get("policy") or {},
+            drift=drift.safe_dump(),
+            health=health,
+            state=state,
+        )
+        if state.get("policy"):
+            self._apply_adaptation_to_policy(state["policy"], adaptation)
+        validation = trust_validation or (self._graph_trust_validation(graph, state) if graph is not None else None)
+        decision = self.governance.evaluate(
+            state=state,
+            graph=graph,
+            policy=state.get("policy") or {},
+            trust=validation,
+            health=health,
+            drift=drift.safe_dump(),
+            adaptation=adaptation,
+        )
+        state["drift"] = drift.safe_dump()
+        state["health"] = health
+        state["adaptation"] = adaptation
+        state.setdefault("trust", {})["graph_validation"] = validation.safe_dump() if validation else {}
+        state.setdefault("governance", {})["last_decision"] = decision.safe_dump()
+        if not decision.allowed:
+            state["governance"]["blocked"] = True
+            state["governance"]["reason"] = "; ".join(decision.violations)
+
+    def _graph_trust_validation(self, graph: ExecutionGraph | None, state: dict[str, Any]):
+        if graph is None:
+            return None
+        tool_scores = (state.get("trust") or {}).get("tools") or {}
+        if not tool_scores:
+            metadata = self._tool_metadata(state.get("policy") or {})
+            tool_scores = {
+                tool: float(values.get("trust_score", values.get("success_rate", 0.5)))
+                for tool, values in metadata.items()
+            }
+        return self.trust_engine.validate_graph(
+            graph,
+            tool_scores=tool_scores,
+            policy=state.get("policy") or {},
+        )
+
+    def _validate_node_governance(
+        self,
+        graph: ExecutionGraph,
+        node: GraphNode,
+        state: dict[str, Any],
+    ):
+        validation = self._graph_trust_validation(
+            ExecutionGraph(goal=graph.goal, nodes=[node], edges=[]),
+            state,
+        )
+        return self.governance.enforce_before_execution(
+            state=state,
+            graph=graph,
+            trust=validation,
+            health=state.get("health") or {},
+            drift=state.get("drift") or {},
+            adaptation=state.get("adaptation") or {},
+            policy=state.get("policy") or {},
+        )
+
+    @staticmethod
+    def _apply_adaptation_to_policy(policy: dict[str, Any], adaptation: dict[str, Any]) -> None:
+        policy["exploration_budget"] = adaptation.get("exploration_budget", policy.get("exploration_budget", 0.24))
+        policy["max_replans"] = adaptation.get("max_replans", policy.get("max_replans", 3))
+        policy["max_graph_nodes"] = min(
+            int(policy.get("max_graph_nodes", 6) or 6),
+            int(adaptation.get("max_graph_nodes", policy.get("max_graph_nodes", 6)) or 6),
+        )
+        policy.setdefault("stability", {})["stabilization_mode"] = adaptation.get("mode") == "stabilization"
+        if adaptation.get("mode") == "stabilization":
+            policy["prefer_deterministic"] = True
+            policy["prefer_skill_reuse"] = True
+            policy["direct_skill_threshold"] = max(float(policy.get("direct_skill_threshold", 0.82)), 0.88)
 
     @staticmethod
     def _increment_failure_count(state: dict[str, Any], key: str) -> None:
@@ -797,7 +1083,108 @@ class AgentEngine:
             ensure_ascii=True,
         )
 
-    def _tool_metadata(self) -> dict[str, dict[str, Any]]:
+    async def _prepare_cognition(self, goal: str, state: dict[str, Any]) -> None:
+        await asyncio.to_thread(self.skill_library.decay_skills, self.memory)
+        drift_report = await asyncio.to_thread(self.drift_detector.detect, state, self.memory, None)
+        health = await asyncio.to_thread(self.health_monitor.evaluate, memory=self.memory, state=state)
+        state["drift"] = drift_report.safe_dump()
+        state["health"] = health
+        policy = await asyncio.to_thread(self.policy_engine.build_policy, goal, self.memory, state)
+        adaptation = await asyncio.to_thread(
+            self.adaptation_controller.control,
+            policy=policy,
+            drift=state["drift"],
+            health=health,
+            state=state,
+        )
+        self._apply_adaptation_to_policy(policy, adaptation)
+        skills = await asyncio.to_thread(self.skill_library.retrieve, self.memory, goal, 4)
+        tool_metadata = self._tool_metadata(policy)
+        trust = await asyncio.to_thread(
+            self.trust_engine.build_trust_scores,
+            self.memory,
+            tool_metadata=tool_metadata,
+            skills=skills,
+            policy=policy,
+            state=state,
+        )
+        hygiene_report = await asyncio.to_thread(
+            self.hygiene.run,
+            memory=self.memory,
+            state=state,
+            skills=skills,
+            policy=policy,
+        )
+        if self.consolidator is not None:
+            compressed_context = await asyncio.to_thread(self.consolidator.compressed_context, goal, 1800)
+        else:
+            compressed_context = await asyncio.to_thread(self.memory.compressed_context_for_prompt, goal, 1800)
+        state["policy"] = policy
+        state["skills"] = skills
+        state["trust"] = trust
+        state["adaptation"] = adaptation
+        state["hygiene"] = hygiene_report.safe_dump()
+        state["compressed_context"] = compressed_context
+        logger.info(
+            "Agent cognition prepared",
+            extra={
+                "event": "agent.cognition",
+                "policy": policy,
+                "skills": skills,
+                "trust": trust,
+                "health": health,
+                "drift": state["drift"],
+                "adaptation": adaptation,
+                "context": compressed_context[:800],
+            },
+        )
+
+    async def _learn_and_consolidate(
+        self,
+        task_id: int | None,
+        graph: ExecutionGraph,
+        state: dict[str, Any],
+        ok: bool,
+    ) -> None:
+        skill = await asyncio.to_thread(
+            self.skill_library.learn_from_run,
+            self.memory,
+            goal=graph.goal,
+            graph=graph,
+            ok=ok,
+            state=state,
+        )
+        if skill:
+            state["skill_learned"] = {
+                "skill_name": skill.get("skill_name"),
+                "success_rate": skill.get("success_rate"),
+                "confidence": skill.get("confidence"),
+                "trust_score": skill.get("trust_score"),
+                "status": skill.get("status"),
+            }
+            await self._record_event(task_id, state, "skill_learned", state["skill_learned"])
+        consolidator = self.consolidator or MemoryConsolidator(self.memory)
+        summaries = await asyncio.to_thread(consolidator.consolidate)
+        state["memory_consolidation"] = summaries
+        current_skills = await asyncio.to_thread(self.skill_library.retrieve, self.memory, graph.goal, 4)
+        hygiene_report = await asyncio.to_thread(
+            self.hygiene.run,
+            memory=self.memory,
+            state=state,
+            skills=current_skills,
+            policy=state.get("policy") or {},
+        )
+        state["hygiene"] = hygiene_report.safe_dump()
+
+    @staticmethod
+    def _record_state_cost(state: dict[str, Any], bucket: str, name: str, value: float) -> None:
+        costs = state.setdefault("costs", {}).setdefault(bucket, {})
+        item = costs.setdefault(name, {"count": 0, "total": 0.0, "average": 0.0})
+        item["count"] += 1
+        item["total"] += float(value)
+        item["average"] = item["total"] / max(1, item["count"])
+
+    def _tool_metadata(self, policy: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
         metadata = {tool: dict(values) for tool, values in TOOLS_METADATA.items()}
         try:
             reliability = self.memory.tool_reliability()
@@ -808,7 +1195,11 @@ class AgentEngine:
             metadata[tool]["success_rate"] = float(stats.get("success_rate", metadata[tool].get("success_rate", 0.5)))
             metadata[tool]["success_count"] = int(stats.get("success_count", 0))
             metadata[tool]["failure_count"] = int(stats.get("failure_count", 0))
-        return metadata
+        trust_scores = self.trust_engine.score_tools(reliability, metadata)
+        for tool, score in trust_scores.items():
+            metadata.setdefault(tool, {"name": tool})
+            metadata[tool]["trust_score"] = score
+        return self.policy_engine.apply_to_tool_metadata(metadata, policy or {})
 
     @staticmethod
     def _plan_to_graph(plan: AgentPlan) -> ExecutionGraph:
@@ -876,4 +1267,3 @@ class AgentEngine:
             if candidate.id == node.id:
                 return index
         return 0
-

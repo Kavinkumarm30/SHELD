@@ -54,3 +54,28 @@ def test_memory_records_runtime_learning_state(tmp_path):
     assert memory.get_world_state()["open_apps"] == ["Visual Studio Code"]
     assert "Tool reliability" in memory.context_for_prompt()
     assert "Recent reflections" in memory.context_for_prompt()
+
+
+def test_memory_records_skills_consolidations_and_costs(tmp_path):
+    memory = MemoryStore(tmp_path / "memory.sqlite3")
+    skill = memory.upsert_skill(
+        skill_name="open_notepad",
+        goal_pattern="notepad open",
+        signature="open_app",
+        graph={"goal": "open notepad", "nodes": [{"id": "open", "tool": "open_app", "input": {"app": "notepad"}}], "edges": []},
+        success=True,
+        metadata={"direct_reusable": True, "tools": ["open_app"]},
+    )
+    memory.record_consolidation(
+        kind="tools",
+        key="tool_reliability",
+        summary="open_app succeeds reliably",
+        confidence=0.9,
+        source_count=1,
+    )
+    memory.record_cost("llm_calls", "planner", 1)
+
+    assert skill["success_rate"] == 1.0
+    assert memory.all_skills()[0]["metadata"]["direct_reusable"] is True
+    assert memory.cost_metrics()["llm_calls:planner"]["count"] == 1
+    assert "Relevant skills" in memory.compressed_context_for_prompt("open notepad")

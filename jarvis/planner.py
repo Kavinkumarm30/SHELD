@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .brain import BrainError, OllamaBrain
+from .trust_engine import TrustEngine
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ Return exactly one JSON object and no Markdown.
 Graph format:
 {{
   "goal": "...",
+  "subgoals": ["small objective", "next objective"],
   "done": false,
   "final_response": "",
   "nodes": [
@@ -101,8 +103,13 @@ Rules:
 - Every node.tool MUST be one of the allowed tools.
 - Never invent tools or output shell commands.
 - Use edges only for real dependencies.
+- Use 1-4 subgoals for larger tasks, then map graph nodes to those subgoals.
 - Independent low-risk nodes may have no edge between them so the scheduler can run them in parallel.
 - Prefer faster, safer, historically reliable tools from the supplied metadata.
+- Prefer high-trust tools and high-confidence skills. Avoid low-trust execution paths.
+- Prefer supplied successful skills when they match the current goal.
+- Follow supplied policy hints, especially deprioritized tools and graph size limits.
+- If stabilization_mode is active, choose deterministic, short, familiar paths.
 - Keep the graph short. Do not exceed max_steps nodes.
 - For unknown URLs, use web_search first. Do not fabricate download URLs.
 - For code execution, only use run_code with Python code that can run in the sandbox.
@@ -133,6 +140,7 @@ Rules:
 - New nodes may depend on completed nodes or other new nodes, but not failed nodes.
 - Do not repeat a failed node unless the new input meaningfully changes it.
 - Prefer faster, safer, historically reliable tools from the supplied metadata.
+- Prefer high-trust tools and avoid weak skill chains.
 - Never invent tools.
 """
 
@@ -236,6 +244,7 @@ class TaskPlanner:
     brain: OllamaBrain
     max_steps: int = 6
     retries: int = 2
+    trust_engine: TrustEngine = field(default_factory=TrustEngine)
 
     def create_plan(
         self,
@@ -286,29 +295,53 @@ Return JSON:
         state: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,
         tool_metadata: dict[str, Any] | None = None,
+        skill_hints: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
+        compressed_context: str = "",
     ):
+        direct_graph = self._graph_from_direct_skill(skill_hints or [], goal, policy or {})
+        if direct_graph is not None:
+            return direct_graph
+
+        effective_max_steps = min(
+            self.max_steps,
+            int((policy or {}).get("max_graph_nodes", self.max_steps) or self.max_steps),
+        )
         prompt = f"""Goal:
 {goal}
 
-Memory context:
-{self._trim(memory_context, 1400)}
+Compressed memory context:
+{self._trim(compressed_context or memory_context, 1500)}
 
 Current state:
-{self._json_for_prompt(state or {}, 1800)}
+{self._json_for_prompt(self._compact_state(state or {}), 1400)}
 
-World state:
-{self._json_for_prompt(world_state or {}, 1600)}
+Compressed world state:
+{self._json_for_prompt(world_state or {}, 1200)}
 
 Tool metadata:
 {self._json_for_prompt(tool_metadata or {}, 1200)}
 
-max_steps: {self.max_steps}
+Reusable skill hints:
+{self._json_for_prompt({"skills": skill_hints or []}, 1200)}
 
-Return one valid execution graph JSON object.
+Execution policy:
+{self._json_for_prompt(policy or {}, 1000)}
+
+Trust guidance:
+{self._json_for_prompt(self._trust_guidance(tool_metadata or {}, skill_hints or [], policy or {}), 1000)}
+
+max_steps: {effective_max_steps}
+
+Return one valid hierarchical execution graph JSON object with goal, subgoals, nodes, and edges.
 """
         data = self._call_json(GRAPH_PLANNER_SYSTEM_PROMPT, prompt, label="planner.create_graph")
         graph = self._validate_graph(data, goal)
-        return self._trim_graph(graph)
+        graph = self._trim_graph(graph)
+        validation = self._validate_trust(graph, tool_metadata or {}, policy or {})
+        if not validation.allowed:
+            return self._trust_rejection_graph(goal, validation.reasons)
+        return graph
 
     def update_after_observation(
         self,
@@ -363,6 +396,9 @@ Return JSON:
         state: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,
         tool_metadata: dict[str, Any] | None = None,
+        skill_hints: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
+        compressed_context: str = "",
     ):
         prompt = f"""Goal:
 {goal}
@@ -371,19 +407,28 @@ Execution graph:
 {json.dumps(graph.safe_dump(), ensure_ascii=True)[:2600]}
 
 Structured state:
-{self._json_for_prompt(state or {}, 2400)}
+{self._json_for_prompt(self._compact_state(state or {}), 1800)}
 
 World state:
-{self._json_for_prompt(world_state or {}, 1600)}
+{self._json_for_prompt(world_state or {}, 1200)}
 
 Recent observations:
 {json.dumps(observations[-6:], ensure_ascii=True, default=str)[:2600]}
 
-Memory context:
-{self._trim(memory_context, 1000)}
+Compressed memory context:
+{self._trim(compressed_context or memory_context, 1000)}
 
 Tool metadata:
 {self._json_for_prompt(tool_metadata or {}, 1200)}
+
+Reusable skill hints:
+{self._json_for_prompt({"skills": skill_hints or []}, 1000)}
+
+Execution policy:
+{self._json_for_prompt(policy or {}, 900)}
+
+Trust guidance:
+{self._json_for_prompt(self._trust_guidance(tool_metadata or {}, skill_hints or [], policy or {}), 800)}
 """
         data = self._call_json(GRAPH_DECISION_SYSTEM_PROMPT, prompt, label="planner.graph_observe")
         decision = self._validate_graph_decision(data)
@@ -481,6 +526,9 @@ Include "strategy": "{strategy}" in the JSON.
         state: dict[str, Any] | None = None,
         world_state: dict[str, Any] | None = None,
         tool_metadata: dict[str, Any] | None = None,
+        skill_hints: list[dict[str, Any]] | None = None,
+        policy: dict[str, Any] | None = None,
+        compressed_context: str = "",
     ):
         if strategy not in REPLAN_STRATEGIES:
             raise PlanError(f"Unknown replan strategy: {strategy}")
@@ -506,19 +554,28 @@ Execution graph:
 {json.dumps(graph.safe_dump(), ensure_ascii=True)[:2600]}
 
 Structured state:
-{self._json_for_prompt(state or {}, 2400)}
+{self._json_for_prompt(self._compact_state(state or {}), 1800)}
 
 World state:
-{self._json_for_prompt(world_state or {}, 1600)}
+{self._json_for_prompt(world_state or {}, 1200)}
 
 Recent observations:
 {json.dumps(observations[-6:], ensure_ascii=True, default=str)[:2400]}
 
-Memory context:
-{self._trim(memory_context, 1000)}
+Compressed memory context:
+{self._trim(compressed_context or memory_context, 1000)}
 
 Tool metadata:
 {self._json_for_prompt(tool_metadata or {}, 1200)}
+
+Reusable skill hints:
+{self._json_for_prompt({"skills": skill_hints or []}, 1000)}
+
+Execution policy:
+{self._json_for_prompt(policy or {}, 900)}
+
+Trust guidance:
+{self._json_for_prompt(self._trust_guidance(tool_metadata or {}, skill_hints or [], policy or {}), 800)}
 
 Return graph decision JSON. Include "strategy": "{strategy}".
 """
@@ -605,6 +662,7 @@ Return graph decision JSON. Include "strategy": "{strategy}".
             payload = self._steps_to_graph_payload(data.get("steps") or [], data.get("goal") or fallback_goal)
             payload["done"] = bool(data.get("done", False))
             payload["final_response"] = str(data.get("final_response") or "")
+            payload["subgoals"] = [str(item) for item in data.get("subgoals", [])]
         else:
             payload = data
             payload.setdefault("goal", fallback_goal)
@@ -683,7 +741,7 @@ Return graph decision JSON. Include "strategy": "{strategy}".
             if previous_id:
                 edges.append([previous_id, node_id])
             previous_id = node_id
-        return {"goal": fallback_goal, "done": False, "final_response": "", "nodes": nodes, "edges": edges}
+        return {"goal": fallback_goal, "subgoals": [], "done": False, "final_response": "", "nodes": nodes, "edges": edges}
 
     def _trim_graph(self, graph):
         from .execution_graph import validate_execution_graph
@@ -694,6 +752,129 @@ Return graph decision JSON. Include "strategy": "{strategy}".
         keep = {node.id for node in graph.nodes}
         graph.edges = [edge for edge in graph.edges if edge[0] in keep and edge[1] in keep]
         return validate_execution_graph(graph)
+
+    def _validate_trust(self, graph, tool_metadata: dict[str, Any], policy: dict[str, Any]):
+        tool_scores = {
+            tool: float(values.get("trust_score", values.get("success_rate", 0.5)))
+            for tool, values in tool_metadata.items()
+            if isinstance(values, dict)
+        }
+        return self.trust_engine.validate_graph(graph, tool_scores=tool_scores, policy=policy)
+
+    def _trust_rejection_graph(self, goal: str, reasons: list[str]):
+        from .execution_graph import ExecutionGraph
+
+        reason = "; ".join(reasons[:3]) or "execution path did not meet trust requirements"
+        return ExecutionGraph(
+            goal=goal,
+            nodes=[],
+            edges=[],
+            done=True,
+            final_response=json.dumps(
+                {
+                    "status": "failed",
+                    "reason": f"Governance rejected the planned execution path: {reason}",
+                },
+                ensure_ascii=True,
+            ),
+        )
+
+    def _trust_guidance(
+        self,
+        tool_metadata: dict[str, Any],
+        skill_hints: list[dict[str, Any]],
+        policy: dict[str, Any],
+    ) -> dict[str, Any]:
+        tools = {
+            tool: {
+                "trust_score": round(float(values.get("trust_score", values.get("success_rate", 0.5))), 3),
+                "risk": values.get("risk", "medium"),
+                "policy": values.get("policy", "neutral"),
+            }
+            for tool, values in sorted(tool_metadata.items())
+            if isinstance(values, dict)
+        }
+        skills = [
+            {
+                "skill_name": skill.get("skill_name"),
+                "trust_score": round(self.trust_engine.score_skill(skill), 3),
+                "confidence": round(float(skill.get("confidence", 0.5) or 0.5), 3),
+                "status": skill.get("status", "active"),
+            }
+            for skill in skill_hints[:4]
+        ]
+        return {
+            "tools": tools,
+            "skills": skills,
+            "min_graph_trust": policy.get("min_graph_trust", self.trust_engine.min_graph_trust),
+            "stabilization_mode": (policy.get("stability") or {}).get("stabilization_mode", False),
+        }
+
+    def _graph_from_direct_skill(
+        self,
+        skill_hints: list[dict[str, Any]],
+        goal: str,
+        policy: dict[str, Any],
+    ):
+        from .execution_graph import ExecutionGraph, GraphNode, validate_execution_graph
+
+        if not policy.get("prefer_skill_reuse", True):
+            return None
+        threshold = float(policy.get("direct_skill_threshold", 0.88))
+        for skill in skill_hints:
+            if skill.get("match_score", 0.0) < threshold:
+                continue
+            if skill.get("success_rate", 0.0) < 0.75:
+                continue
+            if str(skill.get("status") or "active") not in {"active", "promoted"}:
+                continue
+            if self.trust_engine.score_skill(skill) < self.trust_engine.min_skill_trust:
+                continue
+            metadata = skill.get("metadata") or {}
+            sensitive_tools = metadata.get("sensitive_tools") or []
+            required_confidence = 0.78 if sensitive_tools else 0.55
+            if float(skill.get("confidence", 0.0) or 0.0) < required_confidence:
+                continue
+            if not (skill.get("metadata") or {}).get("direct_reusable"):
+                continue
+            graph_data = skill.get("graph") or {}
+            nodes = []
+            for index, raw in enumerate(graph_data.get("nodes", []), start=1):
+                node = GraphNode.model_validate(raw)
+                node.id = f"{node.id}_{index}"
+                node.status = "pending"
+                node.attempts = 0
+                node.result = ""
+                nodes.append(node)
+            old_to_new = {
+                str(raw.get("id")): node.id
+                for raw, node in zip(graph_data.get("nodes", []), nodes)
+            }
+            edges = [
+                [old_to_new.get(source, source), old_to_new.get(target, target)]
+                for source, target in graph_data.get("edges", [])
+            ]
+            return validate_execution_graph(
+                ExecutionGraph(
+                    goal=goal,
+                    subgoals=[str(item) for item in graph_data.get("subgoals", [])],
+                    nodes=nodes,
+                    edges=edges,
+                )
+            )
+        return None
+
+    @staticmethod
+    def _compact_state(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "goal": state.get("goal"),
+            "current_step": state.get("current_step"),
+            "recent_results": (state.get("results") or [])[-4:],
+            "recent_errors": (state.get("errors") or [])[-4:],
+            "artifacts": state.get("artifacts", {}),
+            "skill_reused": state.get("skill_reused"),
+            "policy": state.get("policy"),
+        }
 
     def _loads_json_object(self, text: str) -> dict[str, Any]:
         stripped = text.strip()

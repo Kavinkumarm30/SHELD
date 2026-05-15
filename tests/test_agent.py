@@ -94,6 +94,11 @@ class ParallelGraphPlanner:
         )
 
 
+class ExplodingPlanner:
+    def create_plan(self, *args, **kwargs):
+        raise AssertionError("planner should not be called when a direct skill matches")
+
+
 def test_agent_runs_one_tool_step(tmp_path):
     config = AppConfig(
         dry_run=True,
@@ -151,6 +156,44 @@ def test_agent_runs_parallel_graph_nodes(tmp_path):
     assert result.steps_run == 2
     assert {observation["node_id"] for observation in result.observations} == {"first", "second"}
     assert any(event["event"] == "tool_executed" for event in result.state["runtime_events"])
+
+
+def test_agent_reuses_direct_skill_without_planning(tmp_path):
+    config = AppConfig(
+        dry_run=True,
+        tts_enabled=False,
+        allowed_roots=[tmp_path],
+        memory_db_path=tmp_path / "memory.sqlite3",
+        sandbox_root=tmp_path / "sandbox",
+        agent_max_steps=3,
+    )
+    memory = MemoryStore(config.memory_db_path)
+    memory.upsert_skill(
+        skill_name="open_notepad",
+        goal_pattern="notepad open",
+        signature="open_app",
+        graph={
+            "goal": "open notepad",
+            "nodes": [{"id": "open", "tool": "open_app", "input": {"app": "notepad"}}],
+            "edges": [],
+        },
+        success=True,
+        metadata={"direct_reusable": True, "tools": ["open_app"]},
+    )
+    executor = WindowsExecutor(config)
+    agent = AgentEngine(
+        config=config,
+        planner=ExplodingPlanner(),
+        executor=executor,
+        memory=memory,
+    )
+
+    import asyncio
+
+    result = asyncio.run(agent.run_goal("open notepad"))
+    assert result.ok
+    assert result.state["skill_reused"]["skill_name"] == "open_notepad"
+    assert result.steps_run == 1
 
 
 def test_agent_replans_after_verification_rejection(tmp_path):
