@@ -1,6 +1,37 @@
 # Jarvis Local AI Assistant
 
-Jarvis is a local-first Windows AI voice assistant. It uses faster-whisper for speech-to-text, a fast rule-based router for common commands, Ollama for complex local LLM planning, a strict JSON command parser with recovery retries, a guarded Windows executor, SQLite memory, pyttsx3 for background text-to-speech, and a graph-based autonomous agent runtime with deterministic verification, environment observation, reflection, strategy replanning, reusable skills, policy learning, and compressed planning context.
+Jarvis is a local-first Windows AI voice assistant and governed agent runtime. It uses faster-whisper for speech-to-text, a fast rule-based router for common commands, Ollama for complex local LLM planning, a strict JSON command parser with recovery retries, a guarded Windows executor, SQLite memory, pyttsx3 for background text-to-speech, and a graph-based autonomous agent runtime with deterministic verification, environment observation, reflection, strategy replanning, reusable skills, policy learning, trust scoring, drift detection, runtime health monitoring, governance enforcement, cognitive hygiene, and compressed planning context.
+
+## Current Status
+
+As of 2026-05-19, Jarvis has moved from a capable autonomous runtime into a governed cognitive runtime focused on stability, trust calibration, and bounded adaptation.
+
+Implemented and integrated:
+
+- Graph execution runtime with DAG validation and bounded scheduling.
+- Deterministic verification before semantic verification.
+- World-state tracking, cached environment observation, and lightweight vision awareness.
+- Hierarchical planning and adaptive replanning with supervisor limits.
+- Skill learning, retrieval, lifecycle tracking, promotion, decay, retirement, quarantine, and merging.
+- Policy confidence scoring with repeated-evidence requirements.
+- Dynamic trust scoring for tools, skills, planner output, policies, reflections, and execution paths.
+- Cognitive drift detection for loops, repeated failures, unstable replanning, and verification degradation.
+- Exploration vs exploitation control with stabilization-mode behavior.
+- Runtime health monitoring for latency, memory growth, graph complexity, verification failures, policy conflicts, and token pressure.
+- Governance rules enforcing bounded replans, graph complexity, skill creation rate, policy update rate, and minimum trust.
+- Cognitive hygiene for stale event pruning, policy contradiction cleanup, reflection deduplication, and unstable skill quarantine.
+- Memory consolidation and compressed planning context to keep local 7B-model prompts bounded.
+
+Recent verification:
+
+- Python compile checks pass across `jarvis/` and `tests/`.
+- Manual smoke tests pass for governance, policy, skills, planning, memory, graph scheduling, agent execution, deterministic verification, and executor dry-run behavior.
+- Full `pytest` was not run in the current shell because project dependencies are unavailable there and network installation was blocked by sandbox approval.
+
+Current engineering direction:
+
+- Prioritize cognitive stability, bounded autonomy, predictable execution, and long-term reliability.
+- Avoid adding more agent layers, uncontrolled adaptation, cloud dependencies, larger models, or self-modifying runtime code.
 
 ## Project Structure
 
@@ -19,6 +50,12 @@ JARVIS/
     reflection.py  # post-run reflection and lessons
     skills.py      # reusable workflow learning and retrieval
     policy_engine.py # lightweight policy from tool/cost history
+    trust_engine.py # dynamic trust scoring and graph trust validation
+    drift_detector.py # cognitive drift detection and stabilization signals
+    adaptation_controller.py # bounded exploration vs exploitation control
+    health_monitor.py # runtime health scoring and fallback controls
+    governance.py  # stability rules and execution governance
+    hygiene.py     # memory/policy/reflection/skill cleanup
     consolidation.py # memory summarization and cognitive compression
     vision.py      # lightweight window/screenshot/OCR awareness
     parser.py      # JSON extraction and schema validation
@@ -141,8 +178,16 @@ PowerShell helper:
 - LLM output is never executed as text.
 - Simple commands are handled by deterministic routing before the LLM.
 - Agent mode creates validated execution graphs, schedules dependency-ready nodes, verifies results deterministically first, updates world state, and replans after failures.
-- Proven safe skills can be reused before LLM planning; sensitive skills are supplied as planner hints instead of blindly replayed.
-- Policy learning deprioritizes unreliable or slow tools and prefers deterministic/low-cost actions.
+- Proven safe skills can be reused before LLM planning only when confidence and trust are high enough.
+- Sensitive or dangerous skills require higher confidence and may be quarantined, retired, or blocked.
+- Trust validation runs before execution and rejects low-trust graphs, unstable skill chains, and weak dangerous actions.
+- Policy learning requires repeated evidence; single failures do not create strong long-term policies.
+- Policy confidence, trend strength, and contradictory evidence are tracked explicitly.
+- Cognitive drift detection reduces adaptation and increases deterministic execution when instability appears.
+- Runtime health degradation reduces planning depth, disables risky adaptation, and increases deterministic fallback.
+- Governance rules enforce max replans, max graph complexity, max policy update rate, max skill creation rate, and minimum execution trust.
+- Cognitive hygiene prunes stale runtime memory, removes policy contradictions, deduplicates reflections, and quarantines unstable skills.
+- Policy learning deprioritizes unreliable or slow tools only when evidence is strong enough and prefers deterministic/low-cost actions.
 - Memory consolidation compresses old runtime events and reflections so prompts stay short.
 - The LLM must return one JSON object.
 - The parser extracts messy JSON and can request up to three local LLM JSON repair attempts.
@@ -160,15 +205,18 @@ Agent mode runs this bounded graph loop:
 
 1. Understand the user goal.
 2. Capture a cached environment snapshot and update world state.
-3. Retrieve matching skills, derive a policy, and compress memory/world state.
-4. Reuse a safe direct skill if confidence is high enough; otherwise ask the local LLM for a hierarchical execution graph.
-5. Validate the graph for missing nodes, bad dependencies, and cycles.
-6. Run dependency-ready safe nodes in parallel, bounded by `JARVIS_AGENT_MAX_PARALLEL`.
-7. Verify each result with deterministic checks first, then semantic LLM verification only when needed.
-8. Store observations, runtime events, tool reliability, latency, artifacts, and failures in SQLite.
-9. Learn successful workflows as reusable skills and consolidate old memory into compact summaries.
-10. On failure, replan with `retry_same`, `simplify_task`, `alternative_tool`, then `step_back`.
-11. Stop at `JARVIS_AGENT_MAX_STEPS`, `JARVIS_AGENT_MAX_REPLANS`, or repeated-failure supervisor limits.
+3. Detect drift, score runtime health, derive policy confidence, and compute adaptation controls.
+4. Retrieve matching skills, apply lifecycle/trust filters, and compress memory/world state.
+5. Score tools, skills, planner state, policies, reflections, and candidate execution paths.
+6. Reuse a safe direct skill if confidence and trust are high enough; otherwise ask the local LLM for a hierarchical execution graph.
+7. Validate the graph for missing nodes, bad dependencies, cycles, graph trust, and governance rules.
+8. Run dependency-ready safe nodes in parallel, bounded by `JARVIS_AGENT_MAX_PARALLEL`.
+9. Verify each result with deterministic checks first, then semantic LLM verification only when needed.
+10. Store observations, runtime events, tool reliability, latency, artifacts, and failures in SQLite.
+11. Learn successful workflows as reusable skills, update lifecycle scores, run hygiene, and consolidate old memory into compact summaries.
+12. On failure, replan with bounded strategies such as `retry_same`, `simplify_task`, `alternative_tool`, then `step_back`.
+13. Enter stabilization mode if drift or health degradation is detected.
+14. Stop at `JARVIS_AGENT_MAX_STEPS`, `JARVIS_AGENT_MAX_REPLANS`, repeated-failure supervisor limits, or governance rejection.
 
 Registered tools include `open_app`, `close_app`, `run_code`, `search_file`, `web_search`, `download_file`, `file_copy`, `file_move`, `file_delete`, `volume_control`, `system_control`, and `respond`.
 
@@ -212,6 +260,11 @@ Example learned skill:
   "skill_name": "csv_plot_web_search_download_file_run_code",
   "signature": "web_search->download_file->run_code",
   "success_rate": 0.92,
+  "confidence": 0.86,
+  "decay_score": 0.04,
+  "trust_score": 0.81,
+  "status": "promoted",
+  "failure_patterns": [],
   "metadata": {"direct_reusable": false, "tools": ["web_search", "download_file", "run_code"]}
 }
 ```
@@ -221,9 +274,67 @@ Example policy:
 ```json
 {
   "task_complexity": "low",
+  "confidence": 0.74,
+  "evidence_count": 12,
+  "trend_strength": 0.25,
   "prefer_skill_reuse": true,
   "avoid_llm_planning": true,
-  "deprioritized_tools": ["download_file"]
+  "deprioritized_tools": ["download_file"],
+  "max_graph_nodes": 3,
+  "min_graph_trust": 0.42
+}
+```
+
+Example trust score:
+
+```json
+{
+  "tools": {
+    "download_file": 0.84,
+    "run_code": 0.71,
+    "respond": 0.95
+  },
+  "policy": 0.76,
+  "planner": 0.82
+}
+```
+
+Example drift report:
+
+```json
+{
+  "drift_detected": true,
+  "drift_score": 0.63,
+  "reasons": ["replanning frequency is high", "execution is repeating similar steps"],
+  "stabilization_actions": ["reduce_adaptation_rate", "increase_deterministic_execution", "reduce_replanning"]
+}
+```
+
+Example runtime health:
+
+```json
+{
+  "runtime_health": 0.82,
+  "controls": {
+    "reduce_planning_depth": false,
+    "disable_risky_adaptation": false,
+    "increase_deterministic_fallback": true,
+    "stabilization_recommended": false
+  }
+}
+```
+
+Example governance rejection:
+
+```json
+{
+  "allowed": false,
+  "violations": ["min_execution_trust failed"],
+  "controls": {
+    "deterministic_fallback": true,
+    "disable_risky_adaptation": true,
+    "mode": "stabilization"
+  }
 }
 ```
 
@@ -242,3 +353,5 @@ pytest
 ```
 
 The tests cover parser validation, confirmation enforcement, file search, dry-run app execution, sandbox blocking, execution graph validation, deterministic verification, observer and vision snapshots, reflection, skill learning, policy learning, memory consolidation, cost tracking, and parallel graph scheduling.
+
+Additional governance coverage includes trust validation, drift detection, policy confidence behavior, runtime health controls, stabilization-mode adaptation, governance blocking, and cognitive hygiene cleanup.
